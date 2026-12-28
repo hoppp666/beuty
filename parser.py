@@ -9,7 +9,7 @@ import feedparser
 import requests
 import trafilatura
 
-print(f"[{time.strftime('%H:%M:%S')}] Запуск парсера v5.1 "
+print(f"[{time.strftime('%H:%M:%S')}] Запуск парсера v5.2 "
       "(3 поста / 2 часа, приоритет русских, фильтр желтухи, картинки)...")
 
 RSS_FEEDS = [
@@ -104,6 +104,39 @@ VK_TOKEN = os.environ.get("VK_TOKEN")          # групповой токен �
 # Групповой токен метод photos.getWallUploadServer не поддерживает (ошибка 27).
 VK_USER_TOKEN = os.environ.get("VK_USER_TOKEN") or VK_TOKEN
 RAW_GROUP_ID = os.environ.get("VK_GROUP_ID", "").lstrip("-")
+
+
+def clean_token(token):
+    """Убирает префикс 'access_token=' и лишние пробелы из вставленного токена."""
+    if not token:
+        return token
+    token = token.strip()
+    if token.lower().startswith("access_token="):
+        token = token[len("access_token="):].strip()
+    return token
+
+
+VK_TOKEN = clean_token(VK_TOKEN)
+VK_USER_TOKEN = clean_token(VK_USER_TOKEN)
+
+
+def mask_token(token):
+    """Маскирует токен для диагностики: видно только начало и формат."""
+    if not token:
+        return "НЕ ЗАДАН"
+    kind = (
+        "пользовательский (vk1.a.*)"
+        if token.startswith("vk1.a.")
+        else "групповой/сервисный"
+    )
+    return f"{token[:10]}...({kind}, длина {len(token)})"
+
+
+print(
+    "Диагностика токенов ВК: "
+    f"VK_USER_TOKEN = {mask_token(VK_USER_TOKEN)} | "
+    f"VK_TOKEN = {mask_token(VK_TOKEN)}"
+)
 
 HEADERS = {
     "User-Agent": (
