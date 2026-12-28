@@ -9,7 +9,7 @@ import feedparser
 import requests
 import trafilatura
 
-print(f"[{time.strftime('%H:%M:%S')}] Запуск парсера v5 "
+print(f"[{time.strftime('%H:%M:%S')}] Запуск парсера v5.1 "
       "(3 поста / 2 часа, приоритет русских, фильтр желтухи, картинки)...")
 
 RSS_FEEDS = [
@@ -99,7 +99,10 @@ STEP_DELAY = 2400        # шаг 40 минут: посты через +40/+80/+
 # поэтому за каждые 2 часа выходит ровно 3 поста.
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-VK_TOKEN = os.environ.get("VK_TOKEN")
+VK_TOKEN = os.environ.get("VK_TOKEN")          # групповой токен — для wall.post
+# Пользовательский токен (scope: photos, wall) — НУЖЕН для загрузки картинок.
+# Групповой токен метод photos.getWallUploadServer не поддерживает (ошибка 27).
+VK_USER_TOKEN = os.environ.get("VK_USER_TOKEN") or VK_TOKEN
 RAW_GROUP_ID = os.environ.get("VK_GROUP_ID", "").lstrip("-")
 
 HEADERS = {
@@ -346,22 +349,30 @@ def process_with_gemini(raw_title, full_text, is_russian=False):
 
 def upload_vk_photo(image_bytes):
     """Загружает фото на стену группы. Возвращает 'photo<owner>_<id>' или None."""
-    if not VK_TOKEN or not RAW_GROUP_ID:
+    if not VK_USER_TOKEN or not RAW_GROUP_ID:
         return None
 
     try:
-        # 1. Получаем адрес сервера загрузки
+        # 1. Получаем адрес сервера загрузки (нужен ПОЛЬЗОВАТЕЛЬСКИЙ токен!)
         res = requests.get(
             "https://api.vk.com/method/photos.getWallUploadServer",
             params={
                 "group_id": RAW_GROUP_ID,
-                "access_token": VK_TOKEN,
+                "access_token": VK_USER_TOKEN,
                 "v": "5.199",
             },
             timeout=15,
         ).json()
         if "error" in res:
-            print(f"Ошибка getWallUploadServer: {res['error']}")
+            if res["error"].get("error_code") == 27:
+                print(
+                    "Загрузка картинок недоступна: токен групповой. "
+                    "Для фото нужен ПОЛЬЗОВАТЕЛЬСКИЙ токен — задайте секрет "
+                    "VK_USER_TOKEN (scope: photos, wall), см. инструкцию. "
+                    "Посты продолжат выходить без картинок."
+                )
+            else:
+                print(f"Ошибка getWallUploadServer: {res['error']}")
             return None
         upload_url = res["response"]["upload_url"]
 
@@ -386,7 +397,7 @@ def upload_vk_photo(image_bytes):
                 "server": server,
                 "photo": photo,
                 "hash": photo_hash,
-                "access_token": VK_TOKEN,
+                "access_token": VK_USER_TOKEN,
                 "v": "5.199",
             },
             timeout=15,
