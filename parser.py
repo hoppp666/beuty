@@ -9,7 +9,8 @@ import feedparser
 import requests
 import trafilatura
 
-print(f"[{time.strftime('%H:%M:%S')}] Запуск парсера v4 (событийный фильтр + анти-реклама)...")
+print(f"[{time.strftime('%H:%M:%S')}] Запуск парсера v5 "
+      "(3 поста / 2 часа, приоритет русских, фильтр желтухи, картинки)...")
 
 RSS_FEEDS = [
     "https://www.rap-up.com/feed/",
@@ -57,9 +58,45 @@ FOREIGN_AGENTS_STOP = [
     "кац", "варламов", "шульман",
 ]
 
+# Желтуха: кликбейт, жуткие детали, секс-скандалы, наркотики, неподтвержденные
+# смерти и т.п. Проверяются как подстроки/регэкспы в is_yellow_press().
+YELLOW_PRESS_PATTERNS = [
+    r"шок[!?\s*.]|шокирующ",
+    r"жутк",
+    r"страшн",
+    r"\bтруп",
+    r"изнасил",
+    r"секс[- ]скандал",
+    r"сексуальн\w* насил",
+    r"интим",
+    r"обнаженн",
+    r"\bгол(ая|ую|ое|ые|ом|ым|ой)\b",
+    r"раздет",
+    r"топлес",
+    r"наркотик",
+    r"употреблял\w*\s(наркот|веществ)",
+    r"сгорел(а)?\s(заживо|насмерть)",
+    r"заживо",
+    r"зарезал",
+    r"самоубий",
+    r"покончил(а)?\sс\sсобой",
+    r"повесил(а)?сь",
+    r"убил(а)?\s(свою|своего|жену|мужа|ребен|ребён)",
+    r"сект",
+    r"издевательств",
+    r"жесток",
+    r"погиб(ла|)",
+    r"смертельн",
+    r"трупн",
+    r"кров(ав|ь) в",
+]
+
 HISTORY_FILE = "posted.json"
 MAX_HISTORY = 400
-BATCH_LIMIT = 3
+BATCH_LIMIT = 3          # 3 публикации за один запуск
+STEP_DELAY = 2400        # шаг 40 минут: посты через +40/+80/+120 минут
+# Workflow на GitHub Actions запускается по крону каждые 2 часа,
+# поэтому за каждые 2 часа выходит ровно 3 поста.
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 VK_TOKEN = os.environ.get("VK_TOKEN")
@@ -97,29 +134,117 @@ def contains_stop_words(text):
     return None
 
 
-def fetch_full_article(url):
+def is_yellow_press(text):
+    lower_text = text.lower()
+    for pattern in YELLOW_PRESS_PATTERNS:
+        if re.search(pattern, lower_text):
+            return pattern
+    return None
+
+
+def fetch_page(url):
+    """Скачивает страницу и возвращает (html_text, BeautifulSoup) или (None, None)."""
     try:
         resp = requests.get(url, headers=HEADERS, timeout=15)
         if resp.status_code != 200:
-            return None
-
-        html = resp.text
-        full_text = trafilatura.extract(
-            html, include_comments=False, include_tables=False, no_fallback=False
-        )
-
-        if not full_text:
-            soup = BeautifulSoup(html, "html.parser")
-            paragraphs = [
-                p.get_text(" ", strip=True)
-                for p in soup.find_all("p")
-                if len(p.get_text(strip=True)) > 40
-            ]
-            full_text = "\n\n".join(paragraphs)
-
-        return full_text
+            return None, None
+        return resp.text, BeautifulSoup(resp.text, "html.parser")
     except Exception as e:
         print(f"Ошибка при скачивании страницы {url}: {e}")
+        return None, None
+
+
+def fetch_full_article(url):
+    html, soup = fetch_page(url)
+    if not html:
+        return None
+
+    full_text = trafilatura.extract(
+        html, include_comments=False, include_tables=False, no_fallback=False
+    )
+
+    if not full_text and soup:
+        paragraphs = [
+            p.get_text(" ", strip=True)
+            for p in soup.find_all("p")
+            if len(p.get_text(strip=True)) > 40
+        ]
+        full_text = "\n\n".join(paragraphs)
+
+    return full_text
+
+
+def fetch_og_image(url):
+    """Достает og:image / twitter:image со страницы статьи (запасной вариант)."""
+    _, soup = fetch_page(url)
+    if not soup:
+        return None
+    meta = (
+        soup.find("meta", property="og:image")
+        or soup.find("meta", attrs={"name": "twitter:image"})
+    )
+    if meta and meta.get("content"):
+        return meta["content"].strip()
+    return None
+
+
+def normalize_image_url(url):
+    if not url:
+        return None
+    url = url.strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    if url.startswith("data:") or url.startswith("blob:"):
+        return None
+    return url
+
+
+def extract_image_from_entry(entry):
+    """Картинка из RSS-записи (media, enclosure или первая <img> в summary)."""
+    for key in ("media_content", "media_thumbnail", "enclosures"):
+        for m in entry.get(key) or []:
+            url = normalize_image_url(m.get("url") or m.get("href") or "")
+            if url:
+                return url
+    summary = entry.get("summary", "") or ""
+    if summary:
+        soup = BeautifulSoup(summary, "html.parser")
+        img = soup.find("img")
+        if img and img.get("src"):
+            return normalize_image_url(img["src"])
+    return None
+
+
+def extract_image_from_tg(msg):
+    """Картинка из Telegram-поста (background-image у photo / photo_wrap)."""
+    for sel in (".tgme_widget_message_photo", ".tgme_widget_message_photo_wrap"):
+        el = msg.select_one(sel)
+        if el:
+            found = re.findall(r"url\('([^']+)'\)", el.get("style", ""))
+            if found:
+                # при нескольких вариантах (1x, 2x) последний — самый большой
+                return normalize_image_url(found[-1])
+    return None
+
+
+def download_image(url):
+    """Скачивает картинку. Возвращает байты или None (тогда пост выйдет без нее)."""
+    url = normalize_image_url(url)
+    if not url:
+        return None
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=20)
+        if resp.status_code != 200:
+            return None
+        ctype = resp.headers.get("Content-Type", "").lower()
+        if not ctype.startswith("image/"):
+            return None
+        data = resp.content
+        if len(data) < 3000 or len(data) > 10 * 1024 * 1024:
+            return None
+        return data
+    except Exception as e:
+        print(f"Не удалось скачать картинку ({url[:60]}...): {e}")
         return None
 
 
@@ -142,7 +267,7 @@ def process_with_gemini(raw_title, full_text, is_russian=False):
 
     prompt = (
         "Ты — строгий главный редактор развлекательного паблика ВКонтакте о "
-        "звездах, шоу-бизнесе, громких скандалах, моде и бьюти.\n"
+        "звездах, шоу-бизнесе, моде и бьюти.\n"
         f"{task_lang}\n\n"
         f"Заголовок: {raw_title}\n"
         f"Текст материала:\n{full_text[:6000]}\n\n"
@@ -155,6 +280,12 @@ def process_with_gemini(raw_title, full_text, is_russian=False):
         "промокоды, подборки покупок, обзоры баночек, скрытая реклама салонов "
         "или процедур (вроде «как выбрать гель для ногтей», «5 советов по уходу»). "
         "Пропускай материал, если в нем НЕТ живого новостного события (инфоповода)!\n"
+        "- ЖЕЛТУХА (запрещена!): кликбейтные сенсации и «шок-контент», "
+        "неподтвержденные слухи о смертях и болезнях, интимные подробности и "
+        "секс-скандалы, жуткие детали происшествий и криминала, расследования "
+        "о наркотиках, инсинуации о личной жизни без фактов. Оставляй только "
+        "честные новости о событиях: релизы, концерты, свадьбы, проекты, "
+        "подтвержденные заявления звезд и их представителей.\n"
         "- НЕГАТИВНЫЕ ПЕРСОНЫ И ИНОАГЕНТЫ (для российских звезд): пропускай "
         "иноагентов, уехавших со скандалами артистов и блогеров с токсичной "
         "репутацией. Оставляй только новости про любимых и уважаемых в России "
@@ -164,9 +295,10 @@ def process_with_gemini(raw_title, full_text, is_russian=False):
         "2. ТЕКСТ ПОСТА (если материал прошел все фильтры):\n"
         "- Пиши простыми, живыми, естественными русскими словами.\n"
         "- Избегай канцелярита и дословной кальки с английского.\n"
-        "- Тон подстраивай под событие: скандалы, ссоры и разводы — живо и с "
-        "подробностями; смерть или болезнь звезды — сдержанно и уважительно; "
-        "мода, выходы в свет или музыка (Rap-Up и др.) — стильно и легко.\n"
+        "- Тон подстраивай под событие: громкие новости шоу-бизнеса — живо и с "
+        "подробностями; смерть или болезнь звезды (только если новость "
+        "подтверждена официально) — сдержанно и уважительно; мода, выходы в "
+        "свет или музыка (Rap-Up и др.) — стильно и легко.\n"
         "- Передай ВСЕ ключевые факты целиком без обрывов на полуслове. "
         "Объем: 800–1600 символов, 3–4 абзаца. Без Markdown-разметки (** или #).\n\n"
         "3. ХЕШТЕГИ:\n"
@@ -212,7 +344,64 @@ def process_with_gemini(raw_title, full_text, is_russian=False):
     return None
 
 
-def publish_to_vk(title, body, hashtags, publish_time):
+def upload_vk_photo(image_bytes):
+    """Загружает фото на стену группы. Возвращает 'photo<owner>_<id>' или None."""
+    if not VK_TOKEN or not RAW_GROUP_ID:
+        return None
+
+    try:
+        # 1. Получаем адрес сервера загрузки
+        res = requests.get(
+            "https://api.vk.com/method/photos.getWallUploadServer",
+            params={
+                "group_id": RAW_GROUP_ID,
+                "access_token": VK_TOKEN,
+                "v": "5.199",
+            },
+            timeout=15,
+        ).json()
+        if "error" in res:
+            print(f"Ошибка getWallUploadServer: {res['error']}")
+            return None
+        upload_url = res["response"]["upload_url"]
+
+        # 2. Загружаем файл
+        res = requests.post(
+            upload_url,
+            files={"photo": ("photo.jpg", image_bytes, "image/jpeg")},
+            timeout=40,
+        ).json()
+        server = res.get("server")
+        photo = res.get("photo")
+        photo_hash = res.get("hash")
+        if not server or not photo or not photo_hash:
+            print(f"Некорректный ответ загрузки фото ВК: {str(res)[:200]}")
+            return None
+
+        # 3. Сохраняем фото на стене
+        res = requests.get(
+            "https://api.vk.com/method/photos.saveWallPhoto",
+            params={
+                "group_id": RAW_GROUP_ID,
+                "server": server,
+                "photo": photo,
+                "hash": photo_hash,
+                "access_token": VK_TOKEN,
+                "v": "5.199",
+            },
+            timeout=15,
+        ).json()
+        if "error" in res:
+            print(f"Ошибка saveWallPhoto: {res['error']}")
+            return None
+        saved = res["response"][0]
+        return f"photo{saved['owner_id']}_{saved['id']}"
+    except Exception as e:
+        print(f"Исключение при загрузке фото в ВК: {e}")
+        return None
+
+
+def publish_to_vk(title, body, hashtags, publish_time, image_bytes=None):
     if not VK_TOKEN or not RAW_GROUP_ID:
         print("Пропуск публикации: нет VK_TOKEN или VK_GROUP_ID.")
         return False
@@ -232,6 +421,16 @@ def publish_to_vk(title, body, hashtags, publish_time):
         "v": "5.199",
     }
 
+    # Пытаемся прикрепить картинку; не получилось — публикуем без нее.
+    attachment = None
+    if image_bytes:
+        attachment = upload_vk_photo(image_bytes)
+        if attachment:
+            post_data["attachments"] = attachment
+            print(f"Картинка прикреплена ({attachment}).")
+        else:
+            print("Картинку прикрепить не удалось — публикуем без нее.")
+
     try:
         res = requests.post(
             "https://api.vk.com/method/wall.post", data=post_data, timeout=15
@@ -242,9 +441,10 @@ def publish_to_vk(title, body, hashtags, publish_time):
 
         post_id = res["response"]["post_id"]
         dt_str = datetime.fromtimestamp(publish_time).strftime("%Y-%m-%d %H:%M")
+        with_img = "с картинкой" if attachment else "без картинки"
         print(
-            f"[{time.strftime('%H:%M:%S')}] УСПЕХ! Пост (ID: {post_id}) "
-            f"в отложке на {dt_str}"
+            f"[{time.strftime('%H:%M:%S')}] УСПЕХ! Пост ({with_img}, "
+            f"ID: {post_id}) в отложке на {dt_str}"
         )
         return True
     except Exception as e:
@@ -268,9 +468,17 @@ def collect_rss_candidates(history, seen_urls):
                 if not link or link in seen_urls:
                     continue
 
-                bad_word = contains_stop_words(f"{title} {summary}")
+                check_text = f"{title} {summary}"
+                bad_word = contains_stop_words(check_text)
                 if bad_word:
                     print(f"  [Стоп-слово '{bad_word}'] Пропуск: {title[:55]}...")
+                    seen_urls.add(link)
+                    history.append(link)
+                    continue
+
+                yellow = is_yellow_press(check_text)
+                if yellow:
+                    print(f"  [Желтуха '{yellow}'] Пропуск: {title[:55]}...")
                     seen_urls.add(link)
                     history.append(link)
                     continue
@@ -280,6 +488,7 @@ def collect_rss_candidates(history, seen_urls):
                     "url": link,
                     "title": title,
                     "text": None,
+                    "image_url": extract_image_from_entry(entry),
                     "is_russian": False,
                 })
         except Exception as e:
@@ -314,12 +523,20 @@ def collect_tg_candidates(history, seen_urls):
                     history.append(post_url)
                     continue
 
+                yellow = is_yellow_press(post_text)
+                if yellow:
+                    print(f"  [Желтуха '{yellow}'] Пропуск TG-поста...")
+                    seen_urls.add(post_url)
+                    history.append(post_url)
+                    continue
+
                 first_line = post_text.split("\n")[0][:90]
                 seen_urls.add(post_url)
                 candidates.append({
                     "url": post_url,
                     "title": first_line,
                     "text": post_text,
+                    "image_url": extract_image_from_tg(msg),
                     "is_russian": True,
                 })
         except Exception as e:
@@ -331,18 +548,23 @@ def run():
     history = load_history()
     seen_urls = set(history)
 
-    candidates = collect_rss_candidates(history, seen_urls)
-    candidates.extend(collect_tg_candidates(history, seen_urls))
+    # Русские источники собираем первыми — они в приоритете.
+    ru_candidates = collect_tg_candidates(history, seen_urls)
+    foreign_candidates = collect_rss_candidates(history, seen_urls)
     save_history(history)
 
-    random.shuffle(candidates)
-    print(f"[{time.strftime('%H:%M:%S')}] Всего кандидатов: {len(candidates)}")
+    random.shuffle(ru_candidates)
+    random.shuffle(foreign_candidates)
+
+    candidates = ru_candidates + foreign_candidates
+    print(
+        f"[{time.strftime('%H:%M:%S')}] Кандидаты: {len(ru_candidates)} русских, "
+        f"{len(foreign_candidates)} зарубежных (всего {len(candidates)})"
+    )
     if not candidates:
         return
 
     published_count = 0
-    base_delay = 10800
-    step_delay = 7200
 
     for item in candidates:
         if published_count >= BATCH_LIMIT:
@@ -351,6 +573,7 @@ def run():
         url = item["url"]
         raw_title = item["title"]
         is_russian = item["is_russian"]
+        image_url = item.get("image_url")
         print(f"\n--- Проверяем материал: {raw_title[:65]} ({url}) ---")
 
         full_text = item["text"] if item["text"] else fetch_full_article(url)
@@ -363,6 +586,13 @@ def run():
         bad_word = contains_stop_words(full_text[:2000])
         if bad_word:
             print(f"Обнаружено стоп-слово '{bad_word}' в тексте, пропуск.")
+            history.append(url)
+            save_history(history)
+            continue
+
+        yellow = is_yellow_press(full_text[:2000])
+        if yellow:
+            print(f"Обнаружена желтуха ('{yellow}') в тексте, пропуск.")
             history.append(url)
             save_history(history)
             continue
@@ -388,8 +618,20 @@ def run():
         if not ru_title or not ru_body:
             continue
 
-        publish_time = int(time.time()) + base_delay + (published_count * step_delay)
-        if publish_to_vk(ru_title, ru_body, hashtags, publish_time):
+        # Картинка: из источника или og:image статьи. Не скачалась — без нее.
+        image_bytes = None
+        if not image_url:
+            image_url = fetch_og_image(url)
+        if image_url:
+            image_bytes = download_image(image_url)
+        if image_bytes:
+            print("Картинка для поста скачана.")
+        else:
+            print("Картинки нет — пост выйдет без изображения.")
+
+        # 3 публикации каждые 2 часа: +40 мин, +80 мин, +120 мин от запуска.
+        publish_time = int(time.time()) + (published_count + 1) * STEP_DELAY
+        if publish_to_vk(ru_title, ru_body, hashtags, publish_time, image_bytes):
             published_count += 1
             history.append(url)
             save_history(history)
